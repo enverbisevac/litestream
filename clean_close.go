@@ -1,6 +1,7 @@
 package litestream
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -9,8 +10,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/superfly/ltx"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/benbjohnson/litestream/internal"
 )
@@ -187,7 +190,55 @@ func (db *DB) checksumDBFile(ctx context.Context, commit uint32) (ltx.Checksum, 
 	if fi.Size() != size {
 		return 0, errCleanCloseSize
 	}
-	return ltx.ChecksumReader(&ctxReader{ctx: ctx, r: io.NewSectionReader(db.f, 0, size)}, db.pageSize)
+	return checksumPages(ctx, db.f, db.pageSize, commit, checksumWorkers)
+}
+
+// A page-by-page read is one syscall per page, which on a Windows till behind
+// an antivirus filter left a 280MB file unhashed after the 3s shutdown budget.
+var checksumWorkers = min(runtime.NumCPU(), 4)
+
+const checksumReadBufferBytes = 1 << 20
+
+// checksumPages is ltx.ChecksumReader over the first nPages of r, split across
+// workers: page checksums combine by XOR, so ranges hash in any order.
+func checksumPages(ctx context.Context, r io.ReaderAt, pageSize int, nPages uint32, workers int) (ltx.Checksum, error) {
+	if nPages == 0 {
+		return 0, nil
+	}
+	workers = max(1, min(workers, int(nPages)))
+	per := (nPages + uint32(workers) - 1) / uint32(workers)
+	sums := make([]ltx.Checksum, workers)
+	g, ctx := errgroup.WithContext(ctx)
+	for w := range workers {
+		first := uint32(w) * per
+		last := min(first+per, nPages)
+		if first >= last {
+			continue
+		}
+		g.Go(func() error {
+			section := io.NewSectionReader(r, int64(first)*int64(pageSize), int64(last-first)*int64(pageSize))
+			br := bufio.NewReaderSize(&ctxReader{ctx: ctx, r: section}, checksumReadBufferBytes)
+			page := make([]byte, pageSize)
+			h := ltx.NewHasher()
+			var sum ltx.Checksum
+			for pgno := first + 1; pgno <= last; pgno++ {
+				if _, err := io.ReadFull(br, page); err != nil {
+					return err
+				}
+				sum ^= ltx.ChecksumPageWithHasher(h, pgno, page)
+			}
+			sums[w] = sum
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return 0, err
+	}
+	var sum ltx.Checksum
+	for _, s := range sums {
+		sum ^= s
+	}
+	return ltx.ChecksumFlag | sum, nil
 }
 
 func writeCleanCloseRecord(path string, rec cleanCloseRecord) error {
